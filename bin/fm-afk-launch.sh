@@ -100,6 +100,11 @@
 #                              only on a home that runs the host; exit 2 with one
 #                              line naming a live away record on that home.
 #
+# `enter` (exit 3), `start`, and `start-native` refuse and change nothing while
+# this home holds a standing refusal (a non-blank, or unreadable,
+# config/afk-refuse; docs/configuration.md "Standing away-mode refusal");
+# `stop` and `reconcile` always run, so an away home can always come back.
+#
 # Supported backends: herdr, tmux, and rex for `start`; t3code only through
 # `start-native` (T3 hosts no terminal to create, so the daemon runs as the
 # captain's own tracked background job, which means a Codex captain on t3code
@@ -374,6 +379,9 @@ fm_afk_launch_record_require() {
 }
 
 fm_afk_launch_enter() {
+  # A standing refusal (fm_afk_refuse_if_standing in bin/fm-afk-start.sh) is a
+  # precondition of entry, checked before any record is written.
+  fm_afk_refuse_if_standing || return 3
   fm_afk_launch_catchup_pending && return 1
   if [ "${FM_AFK_MODE:-}" = quiet ]; then
     fm_afk_launch_quiet_needs_nothing
@@ -771,6 +779,7 @@ fm_afk_launch_create_tmux() {  # <captain-target> <captain-backend>
 
 fm_afk_launch_start() {
   local captain_target captain_backend backup artifact had_afk=0 result
+  fm_afk_refuse_if_standing || return 1
   fm_afk_launch_catchup_pending && return 1
   fm_afk_launch_daemon_allowed || return 1
   fm_afk_launch_record_require || return 1
@@ -847,6 +856,7 @@ fm_afk_launch_start() {
 
 fm_afk_launch_start_native() {
   local backup artifact had_afk=0 result=0
+  fm_afk_refuse_if_standing || return 1
   mkdir -p "$FM_AFK_LAUNCH_STATE" || return 1
   fm_afk_launch_catchup_pending && return 1
   fm_afk_launch_daemon_allowed || return 1

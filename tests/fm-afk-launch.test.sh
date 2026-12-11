@@ -58,6 +58,109 @@ GLOBAL_CLEANUP() {
 }
 trap GLOBAL_CLEANUP EXIT
 
+# ---------------------------------------------------------------------------
+# UNIT: a standing refusal (config/afk-refuse) blocks every ENTRY - the record
+# write, both daemon launches, and the direct daemon entry - before anything is
+# written, and never blocks the way back out. docs/configuration.md "Standing
+# away-mode refusal" owns the contract.
+# ---------------------------------------------------------------------------
+refusal_home() {  # <reason-lines...>; prints a temp home with that refusal
+  local st line
+  st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-refuse.XXXXXX")
+  mkdir -p "$st/state" "$st/config"
+  : > "$st/config/supervision-host-off"
+  : > "$st/config/afk-refuse"
+  for line in "$@"; do printf '%s\n' "$line" >> "$st/config/afk-refuse"; done
+  printf '%s' "$st"
+}
+
+refusal_run() {  # <home> <cmd...>
+  local st=$1; shift
+  FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_CONFIG_OVERRIDE="$st/config" \
+    FM_SUPERVISOR_BACKEND=unsupported FM_AFK_LAUNCH_ENTRY="$SLEEPER" "$@" 2>&1
+}
+
+unit_standing_refusal_blocks_entry_not_exit() {
+  local st out status cmd
+  st=$(refusal_home 'Away mode stays off until the injection wedge is fixed.')
+  for cmd in enter start start-native; do
+    out=$(refusal_run "$st" "$LAUNCH" "$cmd")
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      fail "refusal: '$cmd' succeeded despite a standing refusal"
+    elif [ "$cmd" = enter ] && [ "$status" -ne 3 ]; then
+      fail "refusal: 'enter' should exit 3 under a standing refusal, got $status"
+    elif [ -n "$(find "$st/state" -mindepth 1 -print -quit)" ]; then
+      fail "refusal: '$cmd' wrote state despite refusing: $(find "$st/state" -mindepth 1 | tr '\n' ' ')"
+    else
+      case "$out" in
+        *REFUSED*"injection wedge"*) pass "refusal: '$cmd' refuses, names the reason, and writes nothing" ;;
+        *) fail "refusal: '$cmd' did not report the refusal and its reason: $out" ;;
+      esac
+    fi
+  done
+  out=$(refusal_run "$st" "$START")
+  status=$?
+  if [ "$status" -ne 3 ] || [ -n "$(find "$st/state" -mindepth 1 -print -quit)" ]; then
+    fail "refusal: direct daemon entry should exit 3 and write nothing, got $status: $out"
+  else
+    pass "refusal: direct daemon entry exits 3 and writes nothing"
+  fi
+  if refusal_run "$st" "$LAUNCH" stop >/dev/null; then
+    pass "refusal: 'stop' still runs while a refusal stands"
+  else
+    fail "refusal: 'stop' was blocked by a standing refusal"
+  fi
+  rm -rf "$st"
+}
+
+unit_standing_refusal_reason_bounds() {
+  local st out i lines=()
+  for i in $(seq 1 25); do lines+=("refusal reason line $i"); done
+  st=$(refusal_home "${lines[@]}")
+  out=$(refusal_run "$st" "$LAUNCH" enter)
+  case "$out" in
+    *"refusal reason line 20"*"reason truncated after 20 of 25 lines"*)
+      case "$out" in
+        *"refusal reason line 21"*) fail "refusal: an over-long reason was not bounded" ;;
+        *) pass "refusal: an over-long reason is bounded and marked as truncated" ;;
+      esac ;;
+    *) fail "refusal: an over-long reason was not bounded with a marker: $out" ;;
+  esac
+  rm -rf "$st"
+
+  st=$(refusal_home '   ' '')
+  out=$(refusal_run "$st" "$LAUNCH" enter --words 'blank refusal file')
+  case "$out" in
+    *REFUSED*) fail "refusal: a blank refusal file was treated as a refusal" ;;
+    *) if [ -e "$st/state/.afk-contract" ]; then
+         pass "refusal: a blank refusal file is no refusal"
+       else
+         fail "refusal: entry did not proceed past a blank refusal file: $out"
+       fi ;;
+  esac
+  rm -rf "$st"
+
+  st=$(refusal_home 'Away mode stays off.')
+  chmod 000 "$st/config/afk-refuse"
+  if [ -r "$st/config/afk-refuse" ]; then
+    pass "SKIP (this user can read a chmod 000 file): unreadable refusal file"
+  else
+    out=$(refusal_run "$st" "$LAUNCH" enter --words 'unreadable refusal file')
+    case "$out" in
+      *REFUSED*"could not be read"*)
+        if [ -e "$st/state/.afk-contract" ]; then
+          fail "refusal: an unreadable refusal file still let the record be written"
+        else
+          pass "refusal: an unreadable refusal file refuses"
+        fi ;;
+      *) fail "refusal: an unreadable refusal file did not refuse: $out" ;;
+    esac
+  fi
+  chmod 600 "$st/config/afk-refuse"
+  rm -rf "$st"
+}
+
 enter_posture() {  # <home>
   FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" "$CONTRACT" enter >/dev/null 2>&1
 }
@@ -1950,6 +2053,8 @@ unit_clear_failure_aborts_entry
 unit_confirmed_absence_succeeds
 unit_incomplete_restore_retains_backup
 unit_flag_write_failure_aborts
+unit_standing_refusal_blocks_entry_not_exit
+unit_standing_refusal_reason_bounds
 e2e_herdr
 e2e_tmux
 e2e_rex

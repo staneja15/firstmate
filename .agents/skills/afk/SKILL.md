@@ -27,6 +27,7 @@ Hold-for-return is the default and the only reach profile: there is no phone cha
    Read `bin/fm-afk-contract.sh --help` for the flags rather than memorizing them.
    Plain `/afk` with no words is a valid entry with no mandate; the announcement says no instructions were recorded.
    Re-invoking `/afk` while already away with no new words is a refresh and leaves the standing record untouched; new words replace the mandate at once, preserve the original session entry, and archive the superseded words for the return brief.
+   If `enter` prints `afk: REFUSED`, this home holds a standing refusal (`config/afk-refuse`; [`docs/configuration.md`](../../../docs/configuration.md) "Standing away-mode refusal"): stop there, never work around it or enter by hand, relay its reason to the captain in `AGENTS.md` section 9 language, and stay on ordinary supervision; only the captain clears it by removing that file.
 2. **Per harness, after the record exists:**
    - **Pi and pi-signed**: nothing to launch; go on to the announcement.
      No away daemon runs on Pi; the ordinary supervision session (`docs/pi-supervision-branch.md`) keeps running with the record present, and `bin/fm-afk-launch.sh start` refuses on these harnesses.

@@ -3,7 +3,9 @@
 # foreground process when one is not already alive.
 #
 # Usage: fm-afk-start.sh
-#   Sets state/.afk (mode preserved on refresh, see fm_afk_flag_write) unless
+#   Refuses with exit 3 and changes nothing while this home holds a standing
+#   away-mode refusal (fm_afk_refuse_if_standing). Otherwise sets state/.afk
+#   (mode preserved on refresh, see fm_afk_flag_write) unless
 #   FM_AFK_STATE_PREPARED=1, checks state/.supervise-daemon.lock, and:
 #     - prints "afk: daemon already running pid=<pid>" then exits 0 when that
 #       lock is held by a live daemon (a REFRESH: no stale-artifact clear);
@@ -43,7 +45,61 @@ FM_AFK_DAEMON="$FM_AFK_START_DIR/fm-supervise-daemon.sh"
 . "$FM_AFK_START_DIR/fm-wake-lib.sh"
 
 fm_afk_start_usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# STANDING AWAY-MODE REFUSAL. A non-blank config/afk-refuse in this home refuses
+# every away and quiet entry, and its non-blank lines are the reason. It exists
+# because a captain instruction to stay out of away mode lived only in a backlog
+# task body, which the /afk path never reads, so nothing enforced it.
+# bin/fm-afk-launch.sh gates `enter`, `start`, and `start-native` on it, and
+# fm_afk_start_main gates the direct daemon entry, each before touching any
+# state. `stop` and `reconcile` are never gated, so a home can always come back.
+# Absent or blank means no refusal, so an accident that names no reason never
+# disables away mode. Present but unreadable refuses: a refusal may be recorded
+# there, and the only safe reading of a gate that cannot be read is closed.
+# The printed reason is bounded because it lands in a live pane, and an
+# over-long reason ends with an explicit truncation marker naming the file.
+# docs/configuration.md "Standing away-mode refusal" owns the operator contract.
+FM_AFK_REFUSE_MAX_LINES=20
+
+fm_afk_refuse_file() {
+  printf '%s/afk-refuse' "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
+}
+
+# Print the refusal reason and return 0 when a refusal stands; return 1 when not.
+fm_afk_refusal_reason() {
+  local file reason total status=0
+  file=$(fm_afk_refuse_file)
+  [ -e "$file" ] || return 1
+  # grep exits 1 for "no non-blank lines" (no refusal) but 2 for an I/O or
+  # permission error on a file that is present, which must refuse.
+  reason=$(grep -v '^[[:space:]]*$' "$file" 2>/dev/null) || status=$?
+  if [ "$status" -ge 2 ]; then
+    printf '%s exists but could not be read (grep exit %s); away mode stays off until it is made readable or removed\n' \
+      "$file" "$status"
+    return 0
+  fi
+  [ -n "$reason" ] || return 1
+  total=$(printf '%s\n' "$reason" | wc -l | tr -d '[:space:]')
+  printf '%s\n' "$reason" | head -n "$FM_AFK_REFUSE_MAX_LINES"
+  [ "$total" -le "$FM_AFK_REFUSE_MAX_LINES" ] || \
+    printf '... (reason truncated after %s of %s lines; read %s in full)\n' \
+      "$FM_AFK_REFUSE_MAX_LINES" "$total" "$file"
+}
+
+# Return 0 when away or quiet mode may be entered; print the refusal on stderr
+# and return 1 when a standing refusal holds.
+fm_afk_refuse_if_standing() {
+  local reason
+  reason=$(fm_afk_refusal_reason) || return 0
+  {
+    printf 'afk: REFUSED - away and quiet mode are disabled in this home by %s\n' "$(fm_afk_refuse_file)"
+    printf '%s\n' "$reason" | sed 's/^/afk:   /'
+    printf 'afk: nothing was changed. Remove that file to re-enable away and quiet mode.\n'
+    printf 'afk: normal per-wake supervision is unaffected and stays available.\n'
+  } >&2
+  return 1
 }
 
 # Call only before a fresh daemon can produce state, never on a live refresh:
@@ -146,6 +202,9 @@ fm_afk_start_main() {
     -h|--help) fm_afk_start_usage; return 0 ;;
     * ) echo "usage: $(basename "${BASH_SOURCE[1]:-fm-afk-start.sh}")" >&2; return 2 ;;
   esac
+
+  # Before ANY mutation, including the state/.afk write below.
+  fm_afk_refuse_if_standing || return 3
 
   mkdir -p "$FM_AFK_STATE"
   if [ "${FM_AFK_STATE_PREPARED:-0}" = 1 ]; then
