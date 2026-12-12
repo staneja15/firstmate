@@ -27,6 +27,7 @@ install_cd_scripts() {
   local dir=$1
   mkdir -p "$dir/bin"
   cp "$ROOT/bin/fm-cd-pretool-check.sh" "$dir/bin/fm-cd-pretool-check.sh"
+  cp "$ROOT/bin/fm-hook-host-lib.sh" "$dir/bin/fm-hook-host-lib.sh"
   cp "$ROOT/bin/fm-cd-command-policy.mjs" "$dir/bin/fm-cd-command-policy.mjs"
   cp "$ROOT/bin/fm-arm-command-policy.mjs" "$dir/bin/fm-arm-command-policy.mjs"
   chmod +x "$dir/bin/fm-cd-pretool-check.sh" "$dir/bin/fm-cd-command-policy.mjs"
@@ -142,6 +143,30 @@ matrix_case A34 allow 'command -V cd'
 matrix_case A35 allow 'command -pv cd'
 matrix_case A36 allow 'command -vp cd'
 
+# HOME: the one allowed cd target is a single literal absolute path that
+# resolves, symlinks included, to the primary checkout itself; a child, sibling,
+# parent, pushd, option-bearing, unexpanded, or glob target stays denied.
+HOME_LINK="$TMP_ROOT/primary-link"
+ln -s "$PRIMARY" "$HOME_LINK"
+mkdir -p "$TMP_ROOT/primary-sibling/child"
+ln -s "$TMP_ROOT/primary-sibling/child" "$PRIMARY/escape-link"
+matrix_case H01 allow "cd $PRIMARY"
+matrix_case H02 allow "cd $PRIMARY/"
+matrix_case H03 allow "cd \"$PRIMARY\""
+matrix_case H04 allow "cd -- $PRIMARY"
+matrix_case H05 allow "cd $PRIMARY/bin/.."
+matrix_case H06 allow "cd $HOME_LINK"
+matrix_case H07 allow "cd $PRIMARY && git status"
+matrix_case H08 deny "cd $PRIMARY/bin"
+matrix_case H09 deny "cd $TMP_ROOT/primary-sibling"
+matrix_case H10 deny "cd $TMP_ROOT"
+matrix_case H11 deny "cd $PRIMARY && cd projects/foo"
+matrix_case H12 deny "pushd $PRIMARY"
+matrix_case H13 deny "cd -P $PRIMARY"
+matrix_case H14 deny 'cd "$PWD"'
+matrix_case H15 deny "cd $PRIMARY/*"
+matrix_case H16 deny "cd $PRIMARY/escape-link/.."
+
 MATRIX_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fm-cd-policy-matrix.XXXXXX")
 FM_TEST_CLEANUP_DIRS+=("$MATRIX_TMP")
 
@@ -223,6 +248,37 @@ test_inert_in_child_worktree() {
   expect_code 0 "$rc" "cd-guard must be inert in a crewmate/scout linked worktree"
   [ -z "$out" ] || fail "cd-guard produced output in a child worktree: $out"
   pass "cd-guard: inert in a crewmate/scout task worktree (linked git worktree)"
+}
+
+# A worker inherits FM_HOME and an FM_ROOT_OVERRIDE naming the plain primary
+# checkout, so only FM_TASK_ID tells it apart from the primary (issue #8696).
+test_task_marker_stands_down_with_inherited_root_override() {
+  local base dir payload mode out rc
+  base="$TMP_ROOT/marker-base"
+  dir="$TMP_ROOT/marker-wt"
+  make_child_worktree_fixture "$base" "$dir" >/dev/null
+  payload=$(jq -cn '{tool_input:{command:"cd projects/foo"}, toolInput:{command:"cd projects/foo"}, toolCall:{args:{CommandLine:"cd projects/foo"}}}')
+  for mode in --claude --cursor --agy default; do
+    out=$(printf '%s' "$payload" | FM_HOME="$PRIMARY" FM_ROOT_OVERRIDE="$PRIMARY" \
+      "$dir/bin/fm-cd-pretool-check.sh" ${mode#default} 2>&1); rc=$?
+    case $mode in
+      --claude) expect_code 2 "$rc" "unmarked $mode with the override must still deny" ;;
+      --cursor) printf '%s' "$out" | jq -e '.permission == "deny"' >/dev/null 2>&1 \
+        || fail "unmarked $mode with the override must still deny, got: $out" ;;
+      --agy) printf '%s' "$out" | jq -e '.decision == "deny"' >/dev/null 2>&1 \
+        || fail "unmarked $mode with the override must still deny, got: $out" ;;
+      default) expect_code 2 "$rc" "unmarked default mode with the override must still deny" ;;
+    esac
+    assert_contains "$out" '[persistent-cd]' "unmarked $mode deny must carry the reason code"
+    out=$(printf '%s' "$payload" | FM_TASK_ID=task-probe FM_HOME="$PRIMARY" FM_ROOT_OVERRIDE="$PRIMARY" \
+      "$dir/bin/fm-cd-pretool-check.sh" ${mode#default} 2>&1); rc=$?
+    expect_code 0 "$rc" "task-worker $mode must allow"
+    [ -z "$out" ] || fail "task-worker $mode allow must be silent, got: $out"
+  done
+  out=$(FM_TASK_ID=task-probe FM_ROOT_OVERRIDE="$PRIMARY" "$dir/bin/fm-cd-pretool-check.sh" --command 'cd projects/foo' 2>&1); rc=$?
+  expect_code 0 "$rc" "task-worker --command mode must allow"
+  [ -z "$out" ] || fail "task-worker --command allow must be silent, got: $out"
+  pass "cd-guard: stands down under FM_TASK_ID despite an inherited override, still denies unmarked"
 }
 
 test_inert_when_not_firstmate_repo() {
@@ -354,6 +410,121 @@ EOF
   pass "cd-guard: prefilter fast-allows (skips node) when no cd/pushd/popd substring is present"
 }
 
+# A fakebin whose node and jq record each call before deferring to the real
+# tool, so a test can prove which stage decided without changing the decision.
+make_recording_fakebin() {  # <dir> <marker-prefix>
+  local dir=$1 marker=$2 tool tool_path
+  fakebin=$(fm_fakebin "$dir")
+  for tool in bash sh git dirname cat printf sed tr; do
+    tool_path=$(command -v "$tool") || continue
+    ln -s "$tool_path" "$fakebin/$tool"
+  done
+  for tool in node jq; do
+    tool_path=$(command -v "$tool") || fail "test needs $tool to wrap"
+    cat > "$fakebin/$tool" <<EOF
+#!/usr/bin/env bash
+printf 'called\n' >> "$marker-$tool"
+exec "$tool_path" "\$@"
+EOF
+    chmod +x "$fakebin/$tool"
+  done
+  printf '%s\n' "$fakebin"
+}
+
+test_raw_stdin_fast_path_skips_jq() {
+  local fakebin marker="$TMP_ROOT/rawpath" payload rc
+  fakebin=$(make_recording_fakebin "$TMP_ROOT/rawpath-fake" "$marker")
+  for payload in \
+    '{"tool_name":"Bash","tool_input":{"command":"git status && ls -la"}}' \
+    '{"toolName":"run_terminal_command","toolInput":{"command":"tasks-axi list"}}' \
+    '{"tool_name":"Bash","tool_input":{"command":"printf \"a\\nb\" | wc -l"}}'; do
+    rm -f "$marker-jq" "$marker-node"
+    rc=0; printf '%s' "$payload" | PATH="$fakebin" "$CHECK" --claude >/dev/null 2>&1 || rc=$?
+    expect_code 0 "$rc" "cd-free payload must allow: $payload"
+    [ ! -e "$marker-jq" ] || fail "cd-free payload still started jq: $payload"
+  done
+  # Each of these hides cd from a plain substring search through a JSON escape
+  # or a quote, so the raw search must hand it to jq and the policy still denies.
+  for payload in \
+    '{"tool_name":"Bash","tool_input":{"command":"cd projects/foo"}}' \
+    '{"tool_name":"Bash","tool_input":{"command":"c\\d projects/foo"}}' \
+    '{"tool_name":"Bash","tool_input":{"command":"c\"d\" projects/foo"}}' \
+    '{"tool_name":"Bash","tool_input":{"command":"echo\ncd projects/foo"}}' \
+    '{"tool_name":"Bash","tool_input":{"command":"$'"'"'\\143d'"'"' projects/foo"}}'; do
+    rm -f "$marker-jq"
+    rc=0; printf '%s' "$payload" | PATH="$fakebin" "$CHECK" --claude >/dev/null 2>&1 || rc=$?
+    expect_code 2 "$rc" "escaped cd payload must still deny: $payload"
+    [ -e "$marker-jq" ] || fail "escaped cd payload skipped jq: $payload"
+  done
+  pass "cd-guard: raw stdin fast path allows cd-free payloads without jq and still denies escaped cd"
+}
+
+# Model of the original prefilter: strip quotes, backslashes, CR, and LF, then
+# look for a cd/pushd/popd substring unless a quoting-decoder marker is present.
+original_prefilter_passes() {  # <command>
+  local cmd=$1 stripped
+  case "$cmd" in *"\$'"*|*'$"'*) return 0 ;; esac
+  stripped=${cmd//\\/}
+  stripped=${stripped//\"/}
+  stripped=${stripped//\'/}
+  stripped=${stripped//$'\n'/}
+  stripped=${stripped//$'\r'/}
+  case "$stripped" in *cd*|*pushd*|*popd*) return 0 ;; esac
+  return 1
+}
+
+test_generated_commands_match_policy() {
+  local frags words corpus i k cmd expected rc got count=0 denies=0 payload
+  local -a cmds=() verdicts=()
+  frags=(cd pushd popd c d p u s h o ' ' $'\t' $'\n' $'\r' ';' '&&' '|' '&' '(' ')' '{' '}' '$(' '`' '"' "'" "\\" $'\\\n' "\$'" '$"' x abc 1 '>&1' '>' '#' 'X=1 ' 'command ' 'builtin ' 'env ' / . - _ projects/foo cdk $'\xc3\xa9' '$x' '${x}' :)
+  words=(cd pushd popd "c'd'" 'c"d"' 'c\d' 'builtin cd' 'command cd' 'X=1 cd' '"cd"')
+  RANDOM=1717
+  for ((i = 0; i < 220; i++)); do
+    cmd=""
+    # Half the commands open with a deniable word so the corpus exercises
+    # denies as well as allows.
+    if [ $((RANDOM % 2)) -eq 0 ]; then cmd="${words[RANDOM % ${#words[@]}]} "; fi
+    for ((k = RANDOM % 5 + 1; k > 0; k--)); do
+      cmd+=${frags[RANDOM % ${#frags[@]}]}
+    done
+    cmds+=("$cmd")
+  done
+  # The stdin transport extracts through a command substitution, which drops
+  # trailing newlines, so each command is judged a second time in that form.
+  corpus="$TMP_ROOT/generated-corpus"
+  for cmd in "${cmds[@]}"; do
+    printf '%s\0%s\0' "$cmd" "$(printf '%s' "$cmd")"
+  done > "$corpus"
+  # One Node process evaluates the policy owner over the whole corpus.
+  while IFS= read -r got; do verdicts+=("$got"); done < <(FM_POLICY="$PRIMARY/bin/fm-cd-command-policy.mjs" FM_CORPUS="$corpus" node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const { decision } = await import(process.env.FM_POLICY);
+    for (const command of readFileSync(process.env.FM_CORPUS, "utf8").split("\0").slice(0, -1)) {
+      console.log(command && decision(command).decision === "deny" ? "deny" : "allow");
+    }')
+  [ "${#verdicts[@]}" -eq $((2 * ${#cmds[@]})) ] || fail "policy reference returned ${#verdicts[@]} verdicts for ${#cmds[@]} commands"
+  for ((i = 0; i < ${#cmds[@]}; i++)); do
+    cmd=${cmds[$i]}
+    expected=allow
+    if [ "${verdicts[2 * i]}" = deny ] && original_prefilter_passes "$cmd"; then
+      expected=deny
+      denies=$((denies + 1))
+    fi
+    rc=0; "$CHECK" --claude --command "$cmd" >/dev/null 2>&1 || rc=$?
+    got=allow; [ "$rc" -ne 2 ] || got=deny
+    [ "$got" = "$expected" ] || fail "--command $(printf '%q' "$cmd") gave $got, expected $expected"
+    expected=allow
+    if [ "${verdicts[2 * i + 1]}" = deny ] && original_prefilter_passes "$(printf '%s' "$cmd")"; then expected=deny; fi
+    payload=$(jq -cn --arg command "$cmd" '{tool_name:"Bash",tool_input:{command:$command}}')
+    rc=0; printf '%s' "$payload" | "$CHECK" --claude >/dev/null 2>&1 || rc=$?
+    got=allow; [ "$rc" -ne 2 ] || got=deny
+    [ "$got" = "$expected" ] || fail "stdin $(printf '%q' "$cmd") gave $got, expected $expected"
+    count=$((count + 1))
+  done
+  [ "$denies" -gt 0 ] && [ "$denies" -lt "$count" ] || fail "generated corpus must mix allows and denies, got $denies denies of $count"
+  pass "cd-guard: $count generated commands ($denies denies) decide exactly as the original prefilter plus policy on both transports"
+}
+
 # --- policy CLI contract ----------------------------------------------------
 
 test_policy_cli_direct() {
@@ -367,83 +538,31 @@ test_policy_cli_direct() {
     || fail "policy CLI must allow a subshell-local cd"
   [ "$(node "$policy")" = allow ] \
     || fail "policy CLI must allow when no command is supplied"
+  [ "$(node "$policy" --home "$PRIMARY" --command "cd $PRIMARY")" = allow ] \
+    || fail "policy CLI must allow a literal absolute cd to the --home path"
+  [ "$(node "$policy" --command "cd $PRIMARY" | cut -f1)" = deny ] \
+    || fail "policy CLI without --home must exempt no cd target"
   pass "cd-guard: fm-cd-command-policy.mjs CLI honors the deny/allow output contract"
 }
 
 # --- per-harness wiring -----------------------------------------------------
 
-test_claude_wiring() {
-  local settings n
-  settings="$ROOT/.claude/settings.json"
-  [ -f "$settings" ] || fail "tracked .claude/settings.json is missing"
-  n=$(jq -r '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-cd-pretool-check.sh"))] | length' "$settings")
-  [ "$n" = 1 ] || fail "claude PreToolUse must invoke fm-cd-pretool-check.sh exactly once"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-cd-pretool-check.sh") and contains("--claude") and contains("CLAUDE_PROJECT_DIR"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude cd hook must use CLAUDE_PROJECT_DIR and --claude"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-arm-pretool-check.sh"))] | length == 1' "$settings" >/dev/null \
-    || fail "claude cd hook must not displace the watcher-arm hook"
-  pass ".claude/settings.json: PreToolUse invokes the cd-guard alongside the arm guard"
-}
-
-test_codex_wiring() {
-  local settings command
-  settings="$ROOT/.codex/hooks.json"
-  [ -f "$settings" ] || fail "tracked .codex/hooks.json is missing"
-  command=$(jq -r '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-cd-pretool-check.sh"))][0] // empty' "$settings")
-  [ -n "$command" ] || fail "codex PreToolUse must invoke fm-cd-pretool-check.sh"
-  assert_contains "$command" 'pwd -P' "codex cd hook must anchor from the hook process working directory"
-  assert_contains "$command" 'fm-cd-pretool-check.sh' "codex cd hook must invoke the cd-guard"
-  jq -e '[.hooks.PreToolUse[0].hooks[].command | select(contains("fm-arm-pretool-check.sh"))] | length == 1' "$settings" >/dev/null \
-    || fail "codex cd hook must not displace the watcher-arm hook"
-  pass ".codex/hooks.json: PreToolUse invokes the cd-guard alongside the arm guard"
-}
-
-test_grok_wiring() {
-  local settings command
-  settings="$ROOT/.grok/hooks/fm-primary-cd-check.json"
-  [ -f "$settings" ] || fail "tracked grok cd hook config is missing"
-  command=$(jq -r '.hooks.PreToolUse[0].hooks[0].command // empty' "$settings")
-  [ -n "$command" ] || fail "grok cd hook command is missing"
-  assert_contains "$command" 'GROK_WORKSPACE_ROOT' "grok cd hook must anchor from GROK_WORKSPACE_ROOT"
-  assert_contains "$command" 'fm-cd-pretool-check.sh' "grok cd hook must invoke the cd-guard"
-  assert_contains "$command" '${GROK_WORKSPACE_ROOT:-}' "grok cd hook must default-guard the workspace var"
-  pass ".grok primary cd hook: PreToolUse invokes the cd-guard"
-}
-
-test_opencode_wiring() {
-  local plugin content
-  plugin="$ROOT/.opencode/plugins/fm-primary-cd-check.js"
-  [ -f "$plugin" ] || fail "tracked OpenCode cd plugin is missing"
-  content=$(cat "$plugin")
-  assert_contains "$content" 'tool.execute.before' "OpenCode cd plugin must run before tool execution"
-  assert_contains "$content" 'fm-cd-pretool-check.sh' "OpenCode cd plugin must invoke the cd-guard"
-  assert_contains "$content" 'throw new Error' "OpenCode cd plugin must block by throwing"
-  assert_contains "$content" 'worktree' "OpenCode cd plugin must anchor from the git worktree path"
-  pass ".opencode cd plugin: tool.execute.before invokes the cd-guard and blocks by throwing"
-}
-
-test_pi_wiring() {
-  local ext content
-  ext="$ROOT/.pi/extensions/fm-primary-turnend-guard.ts"
-  [ -f "$ext" ] || fail "tracked pi primary extension is missing"
-  content=$(cat "$ext")
-  assert_contains "$content" 'runCdCheck(command)' "pi extension must run the cd check in tool_call"
-  assert_contains "$content" 'fm-cd-pretool-check.sh' "pi extension must invoke the cd-guard owner"
-  assert_contains "$content" 'runPretoolCheck(command)' "pi extension must keep running the watcher-arm check"
-  assert_contains "$content" 'return { block: true, reason:' "pi extension must block on a checker exit 2"
-  pass ".pi primary extension: tool_call runs the cd-guard alongside the watcher-arm check"
-}
-
+# Delegated to bin/fm-lint.sh, the single owner of the lint definition including
+# --external-sources; calling the linter directly here would be a second copy of
+# that definition, and would disagree the moment this checker sourced a shared
+# library.
 test_scripts_are_shellcheck_clean() {
+  local out
   command -v shellcheck >/dev/null 2>&1 || { pass "shellcheck not installed, skipping"; return; }
-  shellcheck "$ROOT/bin/fm-cd-pretool-check.sh" >/dev/null 2>&1 \
-    || fail "bin/fm-cd-pretool-check.sh is not shellcheck-clean"
-  pass "bin/fm-cd-pretool-check.sh is shellcheck-clean"
+  out=$("$ROOT/bin/fm-lint.sh" "$ROOT/bin/fm-cd-pretool-check.sh" 2>&1) \
+    || fail "bin/fm-cd-pretool-check.sh is not lint-clean under the pinned definition: $out"
+  pass "bin/fm-cd-pretool-check.sh is clean under bin/fm-lint.sh"
 }
 
 test_full_acceptance_matrix
 test_fires_in_secondmate_home
 test_inert_in_child_worktree
+test_task_marker_stands_down_with_inherited_root_override
 test_inert_when_not_firstmate_repo
 test_inert_when_not_a_git_repo
 test_e2e_cwd_leak_regression
@@ -452,10 +571,7 @@ test_fail_open_unparseable_json
 test_fail_open_missing_node
 test_fail_open_missing_jq_on_stdin
 test_prefilter_skips_node_without_cd_substring
+test_raw_stdin_fast_path_skips_jq
+test_generated_commands_match_policy
 test_policy_cli_direct
-test_claude_wiring
-test_codex_wiring
-test_grok_wiring
-test_opencode_wiring
-test_pi_wiring
 test_scripts_are_shellcheck_clean
